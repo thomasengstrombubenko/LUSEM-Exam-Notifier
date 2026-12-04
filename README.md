@@ -39,9 +39,10 @@ expected pull request details.
    python -m pip install -r requirements.txt
    ```
 
-3. Copy `.env.example` to `.env` and set the feed URL, Listmonk credentials,
+3. Copy `.env.example` to `.env` and set the ICS feed URL, Listmonk credentials,
    sender email address, and email links. Keep `.env` private; it is ignored by
-   Git.
+   Git. For multiple feeds, create a `feeds.txt` file next to `main.py` with one
+   `label URL` pair per line; when present, it takes precedence over `ICS_URL`.
 
 4. Ensure Listmonk has a list for each course code used by the ICS feed. The
    course code is used to find the list that receives the reminder. The name of the list must match the course code exactly.
@@ -65,16 +66,18 @@ failure pings to that endpoint.
 
 ## Configuration
 
-See `.env.example` for all supported environment variables. `ICS_URL`,
-`LISTMONK_URL`, `LISTMONK_USERNAME`, `LISTMONK_PASSWORD`, and `SENDER_EMAIL`
-must be configured. `TIMEZONE` defaults to `Europe/Stockholm`, `LOG_LEVEL`
-defaults to `INFO`, and the other link and healthcheck settings are optional.
+See `.env.example` for all supported environment variables. Configure `ICS_URL`
+unless you provide `feeds.txt`. `LISTMONK_URL`, `LISTMONK_USERNAME`,
+`LISTMONK_PASSWORD`, and `SENDER_EMAIL` must also be configured. `TIMEZONE`
+defaults to `Europe/Stockholm`, `LOG_LEVEL` defaults to `INFO`, and the other
+link and healthcheck settings are optional.
 
 ## Calendar format
 
-Only events whose description contains an exam line ending in `tentamen` are
-used. The script looks for a course code at the beginning of a description
-line (for example, `SYSB23-26H`) and uses the event summary if no code is
-found. Verify the calendar feed and the resulting campaign dates before
-relying on them; the reminder dates are calculated from the event start date.
+Events with explicit exam details are used; when those details are absent, the
+script can infer exams from exam-hall events or re-examinations. It looks for a
+course code in the description (for example, `SYSB23-26H`) and uses the event
+summary if no code is found. Verify the calendar feed and resulting campaign
+dates before relying on them; reminder dates are calculated from the event
+start date.
 
