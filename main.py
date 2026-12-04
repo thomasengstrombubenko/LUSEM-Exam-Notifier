@@ -36,11 +36,47 @@ LOG_RETENTION_DAYS = 30
 log = logging.getLogger("exam-notifier")
 
 # Regular expressions
-# Match an exam description line such as "Exam module, skriftlig tentamen".
+# Course codes such as NEKA12, SYSB23, HARA50
+CODE_RE = re.compile(r"\b(?P<code>[A-Z]{4}\d{2})\b")
+
+# Module, skriftlig tentamen
 EXAM_LINE_RE = re.compile(
-    r"^(?P<module>.+?),[ \t]*(?P<kind>[^,.\n]*tentamen)[ \t]*$", re.I | re.M)
-# Match course codes such as "SYSB23-26H" to associate exams with Listmonk lists.
-CODE_RE = re.compile(r"^(?P<code>\w+?)-(?P<term>\d{2}[HV])\b", re.M)
+    r"^(?P<module>.+?),\s*"
+    r"(?P<kind>[^,.\n]*\b(?:salstentamen|omtentamen|tentamen)\b[^,.\n]*)$",
+    re.IGNORECASE,
+)
+
+# Module: skriftlig tentamen
+EXAM_COLON_RE = re.compile(
+    r"^(?P<module>[^:]+):\s*"
+    r"(?P<kind>[^,.\n]*\b(?:salstentamen|omtentamen|tentamen)\b[^,.\n]*)$",
+    re.IGNORECASE,
+)
+
+# Skriftlig tentamen, Skriftlig salstentamen,
+# Individuell skriftlig tentamen, Tentamen, etc.
+EXAM_KIND_RE = re.compile(
+    r"^(?P<kind>[^,.\n]*\b(?:salstentamen|omtentamen|tentamen)\b[^,.\n]*)$",
+    re.IGNORECASE,
+)
+
+# Exam-hall locations
+EXAM_LOCATION_RE = re.compile(
+    r"\bSkrivsal\b",
+    re.IGNORECASE,
+)
+
+# Explicit re-examination wording
+REEXAM_RE = re.compile(
+    r"\b(?:omtentamen|re-exam|reexamination)\b",
+    re.IGNORECASE,
+)
+
+# Exclude exam reviews and similar events from the actual exam category
+EXAM_REVIEW_RE = re.compile(
+    r"\b(?:tentamensgenomgång|exam feedback)\b",
+    re.IGNORECASE,
+)
 
 # Timezone to follow
 TIMEZONE = os.environ.get("TIMEZONE", "Europe/Stockholm")
@@ -59,19 +95,174 @@ class Exam:
 
 # --- Exam functions ---
 
+def load_feeds(path: Path) -> list[tuple[str, str]]:
+    """feeds.txt: one 'label' url per line; blank lines and # comments are ignored."""
+    feeds = []
+
+    for line_number, line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), 1
+    ):
+        line = line.strip()
+
+        if not line or line.startswith("#"):
+            continue
+
+        parts = line.split(None, 1)
+
+        if len(parts) != 2:
+            raise ValueError(
+                f"Invalid feeds.txt entry on line {line_number}: "
+                f"expected 'label URL', got {line!r}"
+            )
+
+        label, url = parts
+        feeds.append((label, url.strip()))
+    return feeds
+
+def load_configured_feeds(path: Path) -> list[tuple[str, str]]:
+    """Load feeds.txt when present, otherwise use the configured single feed."""
+    if path.exists():
+        return load_feeds(path)
+    if ICS_URL:
+        return [("ICS_URL", ICS_URL)]
+    raise RuntimeError("No calendar feeds configured: set ICS_URL or add feeds.txt")
+
+def fetch_all_exams(feeds) -> tuple[list[Exam], list[str]]:
+    """Returns (exams from all feeds, deduplicated and sorted; labels of feeds that failed)."""
+    all_exams: set[Exam] = set()
+    failed: list[str] = []
+    for label, url in feeds:
+        try:
+            exams = timed_exams(urlopen(url, timeout=20).read())
+        except Exception as e:
+            log.error("Feed %s failed: %s: %s", label, type(e).__name__, str(e).replace(url, "<url>"))
+            failed.append(label)
+            continue
+        if not exams:
+            log.warning("Feed %s: no exams parsed", label)
+        log.debug("Feed %s: %d exams", label, len(exams))
+        all_exams.update(exams)
+    return sorted(all_exams, key=lambda e: e.start), failed
 
 def parse_exam(ev: Event) -> Exam | None:
-    """Convert an ICS event into an Exam, or ignore events that are not exams."""
     desc = str(ev.get("DESCRIPTION", ""))
+    summary = str(ev.get("SUMMARY", ""))
+    location = str(ev.get("LOCATION", ""))
+
     start = ev.decoded("DTSTART")
-    m = EXAM_LINE_RE.search(desc)
-    if not m or not isinstance(start, datetime):
+    if not isinstance(start, datetime):
         return None
-    c = CODE_RE.search(desc)
+
+    # Ignore all-day events.
+    if not isinstance(start, datetime):
+        return None
+
+    # Don't mistake an exam review for an actual exam.
+    if EXAM_REVIEW_RE.search(summary):
+        return None
+
+    lines = [
+        line.strip()
+        for line in desc.splitlines()
+        if line.strip()
+    ]
+
+    # First, look for explicit module + exam type formats.
+    module = None
+    kind = None
+
+    for i, line in enumerate(lines):
+        match = (
+            EXAM_LINE_RE.fullmatch(line)
+            or EXAM_COLON_RE.fullmatch(line)
+        )
+
+        if match:
+            module = match["module"].strip()
+            kind = match["kind"].strip()
+            break
+
+        # Exam type on its own line, module on the preceding line.
+        match = EXAM_KIND_RE.fullmatch(line)
+
+        if match and i > 0:
+            module = lines[i - 1]
+            kind = match["kind"].strip()
+            break
+
+    has_explicit_exam_details = bool(module and kind)
+
+    # Identify whether this is an exam-hall event.
+    is_exam_hall_event = bool(EXAM_LOCATION_RE.search(location))
+
+    # Re-examinations can have no location, so check the summary too.
+    is_reexam = bool(REEXAM_RE.search(summary))
+
+    # Do not mistake administrative bookings for actual exams.
+    if "Skrivsalsplatser digitala Beställ" in location:
+        return None
+
+    # No explicit exam type? Infer it only for exam-hall events
+    # or explicitly named re-examinations.
+    if not module and (is_exam_hall_event or is_reexam):
+        module_lines = [
+            line for line in lines
+            if not CODE_RE.fullmatch(line)
+            and not re.fullmatch(r"ID\s*\d+", line, re.IGNORECASE)
+            and not re.match(
+                r"^(?:BScSem\d+|SASE)$",
+                line,
+                re.IGNORECASE,
+            )
+            and not re.search(
+                r"\b(?:Lund|Sölvegatan|Lovisastigen|Tunavägen)\b",
+                line,
+                re.IGNORECASE,
+            )
+        ]
+
+        if module_lines:
+            # The module is generally the last meaningful line
+            # before the TimeEdit event ID.
+            candidate = module_lines[-1]
+
+            # Avoid using generic instructions as a module name.
+            if not re.search(
+                r"\b(?:anmälan|digital tenta|digital re-exam)\b",
+                candidate,
+                re.IGNORECASE,
+            ):
+                module = candidate
+
+        if is_reexam:
+            kind = "omtentamen"
+        else:
+            kind = "tentamen"
+
+    # Explicit exam details are enough to identify an exam without a hall location.
+    if not (has_explicit_exam_details or is_exam_hall_event or is_reexam):
+        return None
+
+    if not module:
+        module = "Okänd modul"
+
+    if not kind:
+        kind = "tentamen"
+
+    course_match = CODE_RE.search(desc)
+
+    course = (
+        course_match["code"]
+        if course_match
+        else CODE_RE.search(summary).group()
+        if CODE_RE.search(summary)
+        else summary
+    )
+
     return Exam(
-        course=c["code"] if c else str(ev.get("SUMMARY", "")),
-        module=m["module"].strip(),
-        kind=m["kind"].strip(),
+        course=course,
+        module=module,
+        kind=kind,
         start=start.astimezone(TZ),
     )
 
@@ -99,10 +290,10 @@ def build_email(kind, exam, closes) -> tuple[str, str]:
     if kind == "opens":
         subject = f"Anmälan öppen för tentamen i {exam.module}"
         body = f"""
-    <p>Från och med idag kan du anmäla dig till tentamen i {html.escape(exam.module)}.
+    <p>Från och med idag kan du anmäla dig till tentamen i {html.escape(exam.course)}: {html.escape(exam.module)}.
     Sista anmälningsdag är: <strong>{swedish_date(closes)}</strong>.</p>
     <p>Anmäl dig i <a href="{LADOK_URL}">Ladok</a></p>
-    <p>Vill du se/bidra till källkoden för det här scriptet? Den finns här:
+    <p>Vill du kika på koden eller hjälpa till att utveckla scriptet?
     <a href="{GITHUB_URL}">GitHub</a></p>
     <p>OBS: Alla datum är uträknade, dubbelkolla Ladok för korrekta uppgifter.</p>
     """
@@ -111,10 +302,10 @@ def build_email(kind, exam, closes) -> tuple[str, str]:
     elif kind == "midway":
         subject = f"Anmälan för tentamen i {exam.module} stänger om en vecka"
         body=f"""
-<p>Anmälan till tentamen i {html.escape(exam.module)} stänger om en vecka.
+<p>Anmälan till tentamen i {html.escape(exam.course)}: {html.escape(exam.module)} stänger om en vecka.
 Sista anmälningsdag är: <strong>{swedish_date(closes)}</strong>.</p>
 <p>Anmäl dig i <a href="{LADOK_URL}">Ladok</a></p>
-<p>Vill du se/bidra till källkoden för det här scriptet? Den finns här:
+<p>Vill du kika på koden eller hjälpa till att utveckla scriptet?
 <a href="{GITHUB_URL}">GitHub</a></p>
 <p>OBS: Alla datum är uträknade, dubbelkolla Ladok för korrekta uppgifter.</p>
 """
@@ -123,9 +314,9 @@ Sista anmälningsdag är: <strong>{swedish_date(closes)}</strong>.</p>
     elif kind == "closes":
         subject = f"Anmälan för tentamen i {exam.module} stänger idag"
         body=f"""
-<p>Idag stänger anmälan för tentamen i {html.escape(exam.module)}, glöm inte att anmäla dig.</p>
+<p>Idag stänger anmälan för tentamen i {html.escape(exam.course)}: {html.escape(exam.module)}, glöm inte att anmäla dig.</p>
 <p>Anmäl dig i <a href="{LADOK_URL}">Ladok</a></p>
-<p>Vill du se/bidra till källkoden för det här scriptet? Den finns här:
+<p>Vill du kika på koden eller hjälpa till att utveckla scriptet?
 <a href="{GITHUB_URL}">GitHub</a></p>
 <p>OBS: Alla datum är uträknade, dubbelkolla Ladok för korrekta uppgifter.</p>
 """        
@@ -189,7 +380,9 @@ def run() -> str:
     if not listmonk.login(LISTMONK_USERNAME, LISTMONK_PASSWORD): # login() returns False silently
         raise RuntimeError("listmonk login failed (check the URL scheme and the API user/token)")
 
-    exams = timed_exams(urlopen(ICS_URL, timeout=20).read())
+    feeds = load_configured_feeds(Path(__file__).with_name("feeds.txt"))
+    exams, failed_feeds = fetch_all_exams(feeds)
+
     if not exams:
         raise RuntimeError("No exams parsed from the feed. Has the format changed?")
     upcoming = [e for e in exams if e.start > today]
