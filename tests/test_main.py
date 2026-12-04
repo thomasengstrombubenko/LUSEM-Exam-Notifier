@@ -23,6 +23,33 @@ def make_calendar(*events: Event) -> bytes:
     return calendar.to_ical()
 
 
+def test_load_configured_feeds_uses_ics_url_when_file_is_missing(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(main, "ICS_URL", "https://example.com/exams.ics")
+
+    assert main.load_configured_feeds(tmp_path / "feeds.txt") == [
+        ("ICS_URL", "https://example.com/exams.ics")
+    ]
+
+
+def test_load_configured_feeds_prefers_feeds_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "ICS_URL", "https://example.com/exams.ics")
+    feed_file = tmp_path / "feeds.txt"
+    feed_file.write_text("course https://example.com/course.ics\n", encoding="utf-8")
+
+    assert main.load_configured_feeds(feed_file) == [
+        ("course", "https://example.com/course.ics")
+    ]
+
+
+def test_load_configured_feeds_requires_configuration(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "ICS_URL", None)
+
+    with pytest.raises(RuntimeError, match="No calendar feeds configured"):
+        main.load_configured_feeds(tmp_path / "feeds.txt")
+
+
 def test_parse_exam_extracts_course_module_kind_and_local_start():
     start = datetime(2026, 6, 1, 9, tzinfo=timezone.utc)
     event = make_event(
@@ -157,3 +184,80 @@ def test_send_reminder_skips_existing_campaign(monkeypatch):
     monkeypatch.setattr(main.listmonk, "create_campaign", unexpected_campaign_creation)
 
     assert main.send_reminder("opens", exam, 7, {name}, exam.start) is None
+
+@pytest.mark.parametrize(
+    ("description", "expected_module", "expected_kind"),
+    [
+        (
+            "SYSB23-26H\nDatabaser, skriftlig tentamen\nID 123",
+            "Databaser",
+            "skriftlig tentamen",
+        ),
+        (
+            "FEKA10-26H\nOrganisation\n"
+            "Organisation: skriftlig tentamen\nID 124",
+            "Organisation",
+            "skriftlig tentamen",
+        ),
+        (
+            "SYSA21-26H\nSystemanalys & modellering\n"
+            "Skriftlig salstentamen\nID 125",
+            "Systemanalys & modellering",
+            "Skriftlig salstentamen",
+        ),
+        (
+            "IBUA51-26H\nIndividuell skriftlig tentamen\nID 126",
+            "IBUA51-26H",
+            "Individuell skriftlig tentamen",
+        ),
+    ],
+)
+def test_parse_exam_explicit_formats(
+    description,
+    expected_module,
+    expected_kind,
+):
+    event = make_event(
+        description,
+        datetime(2026, 11, 26, 7, tzinfo=timezone.utc),
+        summary="SYSB23",
+    )
+    event.add("location", "Skrivsal MA 10")
+
+    exam = main.parse_exam(event)
+
+    assert exam is not None
+    assert exam.module == expected_module
+    assert exam.kind == expected_kind
+
+def test_parse_exam_module_only_format():
+    event = make_event(
+        "NEKA12-26H\n"
+        "Makroekonomisk teori och ekonomisk politik\n"
+        "ID 5690912",
+        datetime(2027, 1, 13, 13, tzinfo=timezone.utc),
+        summary="NEKA12",
+    )
+    event.add("location", "Skrivsal MA 10")
+
+    exam = main.parse_exam(event)
+
+    assert exam is not None
+    assert exam.course == "NEKA12"
+    assert exam.module == "Makroekonomisk teori och ekonomisk politik"
+    assert exam.kind == "tentamen"
+
+def test_parse_exam_reexam_without_location():
+    event = make_event(
+        "HARA28-26H\n"
+        "Digital re-exam (Inspera), bring your computer.\n"
+        "ID 5751854",
+        datetime(2026, 12, 4, 7, tzinfo=timezone.utc),
+        summary="Omtentamen med föranmälan, HARA28",
+    )
+
+    exam = main.parse_exam(event)
+
+    assert exam is not None
+    assert exam.course == "HARA28"
+    assert exam.kind == "omtentamen"
