@@ -6,6 +6,7 @@ from listmonk.models import Campaign
 from pathlib import Path
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
+import argparse
 import html, listmonk
 import logging, sys, traceback
 import os
@@ -312,10 +313,13 @@ def build_email(kind, exam, closes) -> tuple[str, str]:
 """
     return subject, body
 
+def campaign_name(kind, exam) -> str:
+    """Unique campaign name for one reminder. Only visible in Listmonk, not to subscribers."""
+    return f"{kind}|{exam.course}|{exam.module}|{exam.start.date()}"
+
 def send_reminder(kind, exam, list_id, existing_names, closes):
     """Create a campaign unless this exact reminder was already scheduled."""
-    # Only visible in Listmonk, not visible to list subscribers
-    name = f"{kind}|{exam.course}|{exam.module}|{exam.start.date()}"
+    name = campaign_name(kind, exam)
     if name in existing_names:
         return
     subject, body = build_email(kind, exam, closes)
@@ -362,8 +366,11 @@ def swedish_date(d) -> str:
     """Convert a datetime to Swedish long date form, e.g. 1 januari 2024."""
     return f"{d.day} {MONTHS_SV[d.month - 1]} {d.year}"
 
-def run() -> str:
-    """Refresh the calendar and start only reminders due on the current date."""
+def run(dry_run: bool = False) -> str:
+    """Refresh the calendar and start only reminders due on the current date.
+
+    With dry_run=True nothing is created or sent; the reminders are only logged.
+    """
     today = datetime.now(TZ)
 
     listmonk.set_url_base(LISTMONK_URL)
@@ -397,6 +404,13 @@ def run() -> str:
         for kind, day in (("opens", opens), ("midway", mid), ("closes", closes)):
             if day.date() != today.date():
                 continue
+            if dry_run:
+                name = campaign_name(kind, exam)
+                if name not in existing:
+                    subject, _ = build_email(kind, exam, closes)
+                    started += 1
+                    log.info("Dry run: would start campaign %s (list=%d): %s", name, list_id, subject)
+                continue
             campaign = send_reminder(kind, exam, list_id, existing, closes)
             if campaign is None:
                 continue
@@ -405,26 +419,37 @@ def run() -> str:
             started += 1
             log.info("Started campaign %s (id=%d, list=%d)", campaign.name, campaign.id, list_id)
 
-    summary = f"{len(exams)} exams, {started} campaigns started"
+    summary = f"{len(exams)} exams, {started} campaigns {'would be started (dry run)' if dry_run else 'started'}"
     # Reminders from the working feeds have been sent above; now make the
     # failure visible (non-zero exit and /fail ping in main()).
     if failed_feeds:
         raise RuntimeError(f"{summary}, but these feeds failed: {', '.join(failed_feeds)}")
     return summary
 
-def main() -> None:
+def main(argv=None) -> None:
+    # argparse rejects unknown options, so a typo such as --dryrun stops the
+    # script instead of silently doing a real run.
+    parser = argparse.ArgumentParser(description="Start exam registration reminder campaigns.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="only log the reminders that would be sent; create and send nothing")
+    args = parser.parse_args(argv)
+
     setup_logging(datetime.now(TZ))
     prune_old_logs(LOG_RETENTION_DAYS)
-    log.info("=== Run started ===")
-    ping_healthcheck("/start")
+    log.info("=== Run started%s ===", " (dry run)" if args.dry_run else "")
+    # A dry run is a manual test, so it does not ping the healthcheck.
+    if not args.dry_run:
+        ping_healthcheck("/start")
     try:
-        summary = run()
+        summary = run(dry_run=args.dry_run)
     except Exception:
         log.exception("Run failed")                       # message plus traceback
-        ping_healthcheck("/fail", traceback.format_exc())
+        if not args.dry_run:
+            ping_healthcheck("/fail", traceback.format_exc())
         sys.exit(1)                                       # non-zero exit code, so cron sees the failure
     log.info("=== Run finished: %s ===", summary)
-    ping_healthcheck("", summary)
+    if not args.dry_run:
+        ping_healthcheck("", summary)
     
 if __name__ == "__main__":
     main()

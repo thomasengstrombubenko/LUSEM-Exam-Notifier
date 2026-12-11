@@ -283,14 +283,19 @@ def fake_run_environment(monkeypatch, exams, failed_feeds):
     return start_campaign
 
 
-def exam_opening_today():
-    """An exam whose registration opens today (three weeks before the exam)."""
+def exam_starting_in(delta, course="SYSB23"):
+    """An exam that starts `delta` from now."""
     return main.Exam(
-        course="SYSB23",
+        course=course,
         module="Module A",
         kind="tentamen",
-        start=datetime.now(main.TZ) + timedelta(weeks=3),
+        start=datetime.now(main.TZ) + delta,
     )
+
+
+def exam_opening_today():
+    """An exam whose registration opens today (three weeks before the exam)."""
+    return exam_starting_in(timedelta(weeks=3))
 
 
 def test_run_succeeds_when_all_feeds_work(monkeypatch):
@@ -315,3 +320,132 @@ def test_run_names_failed_feeds_when_no_exams_were_parsed(monkeypatch):
 
     with pytest.raises(RuntimeError, match="failed feeds: first, second"):
         main.run()
+
+
+def test_run_fails_when_listmonk_login_fails(monkeypatch):
+    fake_run_environment(monkeypatch, [exam_opening_today()], [])
+    monkeypatch.setattr(main.listmonk, "login", Mock(return_value=False))
+
+    with pytest.raises(RuntimeError, match="listmonk login failed"):
+        main.run()
+
+
+def test_run_fails_when_feeds_contain_no_exams(monkeypatch):
+    fake_run_environment(monkeypatch, [], [])
+
+    with pytest.raises(RuntimeError, match="No exams parsed from any feed"):
+        main.run()
+
+
+@pytest.mark.parametrize(
+    ("weeks_until_exam", "kind"),
+    [(3, "opens"), (2, "midway"), (1, "closes")],
+)
+def test_run_sends_the_reminder_that_is_due_today(monkeypatch, weeks_until_exam, kind):
+    fake_run_environment(monkeypatch, [exam_starting_in(timedelta(weeks=weeks_until_exam))], [])
+
+    main.run()
+
+    name = main.listmonk.create_campaign.call_args.kwargs["name"]
+    assert name.startswith(f"{kind}|SYSB23|")
+
+
+def test_run_sends_nothing_when_no_reminder_is_due_today(monkeypatch):
+    start_campaign = fake_run_environment(
+        monkeypatch, [exam_starting_in(timedelta(weeks=3, days=1))], []
+    )
+
+    assert main.run() == "1 exams, 0 campaigns started"
+    start_campaign.assert_not_called()
+
+
+def test_run_ignores_exams_that_have_already_started(monkeypatch, caplog):
+    # NEKA12 has no list, so a warning would show if the past exam were processed.
+    start_campaign = fake_run_environment(
+        monkeypatch, [exam_starting_in(timedelta(days=-1), course="NEKA12")], []
+    )
+
+    assert main.run() == "1 exams, 0 campaigns started"
+    start_campaign.assert_not_called()
+    assert "NEKA12" not in caplog.text
+
+
+def test_run_does_not_resend_an_existing_campaign(monkeypatch):
+    exam = exam_opening_today()
+    start_campaign = fake_run_environment(monkeypatch, [exam], [])
+    existing_name = f"opens|{exam.course}|{exam.module}|{exam.start.date()}"
+    monkeypatch.setattr(
+        main.listmonk, "campaigns", Mock(return_value=[SimpleNamespace(name=existing_name)])
+    )
+
+    assert main.run() == "1 exams, 0 campaigns started"
+    start_campaign.assert_not_called()
+
+
+def test_run_skips_and_warns_about_courses_without_a_list(monkeypatch, caplog):
+    start_campaign = fake_run_environment(
+        monkeypatch, [exam_starting_in(timedelta(weeks=3), course="NEKA12")], []
+    )
+
+    assert main.run() == "1 exams, 0 campaigns started"
+    start_campaign.assert_not_called()
+    assert "No listmonk list for course NEKA12" in caplog.text
+
+def test_run_dry_run_creates_and_sends_nothing(monkeypatch, caplog):
+    start_campaign = fake_run_environment(monkeypatch, [exam_opening_today()], [])
+    caplog.set_level("INFO", logger="exam-notifier")
+
+    assert main.run(dry_run=True) == "1 exams, 1 campaigns would be started (dry run)"
+    main.listmonk.create_campaign.assert_not_called()
+    start_campaign.assert_not_called()
+    assert "Dry run: would start campaign opens|SYSB23|" in caplog.text
+
+
+def test_run_dry_run_skips_existing_campaigns(monkeypatch):
+    exam = exam_opening_today()
+    fake_run_environment(monkeypatch, [exam], [])
+    monkeypatch.setattr(
+        main.listmonk,
+        "campaigns",
+        Mock(return_value=[SimpleNamespace(name=main.campaign_name("opens", exam))]),
+    )
+
+    assert main.run(dry_run=True) == "1 exams, 0 campaigns would be started (dry run)"
+
+
+def fake_main_environment(monkeypatch):
+    """Replace logging, the healthcheck and run() so main() can be tested on its own."""
+    run = Mock(return_value="summary")
+    ping = Mock()
+    monkeypatch.setattr(main, "setup_logging", Mock())
+    monkeypatch.setattr(main, "prune_old_logs", Mock())
+    monkeypatch.setattr(main, "ping_healthcheck", ping)
+    monkeypatch.setattr(main, "run", run)
+    return run, ping
+
+
+def test_main_dry_run_flag_skips_the_healthcheck(monkeypatch):
+    run, ping = fake_main_environment(monkeypatch)
+
+    main.main(["--dry-run"])
+
+    run.assert_called_once_with(dry_run=True)
+    ping.assert_not_called()
+
+
+def test_main_without_flags_does_a_real_run(monkeypatch):
+    run, ping = fake_main_environment(monkeypatch)
+
+    main.main([])
+
+    run.assert_called_once_with(dry_run=False)
+    assert ping.call_count == 2  # /start and success
+
+
+def test_main_rejects_unknown_options(monkeypatch):
+    run, _ = fake_main_environment(monkeypatch)
+
+    with pytest.raises(SystemExit):
+        main.main(["--dryrun"])
+
+    run.assert_not_called()

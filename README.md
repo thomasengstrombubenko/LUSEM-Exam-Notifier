@@ -60,6 +60,16 @@ systemd. It checks the feed each time it runs and starts campaigns only when a
 reminder date matches the current date. Campaign names prevent the same
 reminder from being started again on subsequent runs.
 
+To check what a run would do without creating or sending anything, use:
+
+```sh
+python main.py --dry-run
+```
+
+A dry run still logs in to Listmonk and reads the lists and existing
+campaigns, but only logs the reminders that would be started. It does not
+send healthcheck pings.
+
 Logs are written to `logs/` and old log files are removed after 30 days.
 `HEALTHCHECK_URL` is optional; when set, the script sends start, success, and
 failure pings to that endpoint.
