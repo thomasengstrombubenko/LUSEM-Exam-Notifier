@@ -1,4 +1,4 @@
-icalendar
-listmonk
-requests
-python-dotenv
+icalendar==7.3.2
+listmonk==0.7.33
+requests==2.34.2
+python-dotenv==1.2.4
