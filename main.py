@@ -2,7 +2,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from icalendar import Calendar, Event
-from listmonk.models import Campaign
 from pathlib import Path
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
@@ -151,8 +150,6 @@ def parse_exam(ev: Event) -> Exam | None:
     location = str(ev.get("LOCATION", ""))
 
     start = ev.decoded("DTSTART")
-    if not isinstance(start, datetime):
-        return None
 
     # Ignore all-day events.
     if not isinstance(start, datetime):
