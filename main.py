@@ -78,6 +78,16 @@ EXAM_REVIEW_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Description lines that are never a module name:
+# TimeEdit event IDs ("ID 5690912")
+EVENT_ID_RE = re.compile(r"ID\s*\d+", re.IGNORECASE)
+# Student group labels
+GROUP_LABEL_RE = re.compile(r"BScSem\d+|SASE", re.IGNORECASE)
+# Addresses
+ADDRESS_RE = re.compile(r"\b(?:Lund|Sölvegatan|Lovisastigen|Tunavägen)\b", re.IGNORECASE)
+# Generic instructions
+INSTRUCTION_RE = re.compile(r"\b(?:anmälan|digital tenta|digital re-exam)\b", re.IGNORECASE)
+
 # Timezone to follow
 TIMEZONE = os.environ.get("TIMEZONE", "Europe/Stockholm")
 TZ = ZoneInfo(TIMEZONE)
@@ -144,7 +154,47 @@ def fetch_all_exams(feeds) -> tuple[list[Exam], list[str]]:
         all_exams.update(exams)
     return sorted(all_exams, key=lambda e: e.start), failed
 
+def find_explicit_exam_details(lines: list[str]) -> tuple[str, str] | None:
+    """Return (module, kind) when the description spells them out, otherwise None."""
+    for i, line in enumerate(lines):
+        # "Module, skriftlig tentamen" or "Module: skriftlig tentamen"
+        match = EXAM_LINE_RE.fullmatch(line) or EXAM_COLON_RE.fullmatch(line)
+        if match:
+            return match["module"].strip(), match["kind"].strip()
+
+        # Exam type on its own line, module on the preceding line.
+        match = EXAM_KIND_RE.fullmatch(line)
+        if match and i > 0:
+            return lines[i - 1], match["kind"].strip()
+    return None
+
+def guess_module(lines: list[str]) -> str | None:
+    """Guess the module name when the description does not spell it out."""
+    module_lines = [
+        line for line in lines
+        if not CODE_RE.fullmatch(line)
+        and not EVENT_ID_RE.fullmatch(line)
+        and not GROUP_LABEL_RE.fullmatch(line)
+        and not ADDRESS_RE.search(line)
+    ]
+    if not module_lines:
+        return None
+
+    # The module is generally the last meaningful line before the TimeEdit event ID.
+    candidate = module_lines[-1]
+
+    # Avoid using generic instructions as a module name.
+    if INSTRUCTION_RE.search(candidate):
+        return None
+    return candidate
+
+def find_course(desc: str, summary: str) -> str:
+    """Course code from the description or the summary; otherwise the summary itself."""
+    match = CODE_RE.search(desc) or CODE_RE.search(summary)
+    return match["code"] if match else summary
+
 def parse_exam(ev: Event) -> Exam | None:
+    """Convert an ICS event into an Exam, or ignore events that are not exams."""
     desc = str(ev.get("DESCRIPTION", ""))
     summary = str(ev.get("SUMMARY", ""))
     location = str(ev.get("LOCATION", ""))
@@ -159,107 +209,30 @@ def parse_exam(ev: Event) -> Exam | None:
     if EXAM_REVIEW_RE.search(summary):
         return None
 
-    lines = [
-        line.strip()
-        for line in desc.splitlines()
-        if line.strip()
-    ]
-
-    # First, look for explicit module + exam type formats.
-    module = None
-    kind = None
-
-    for i, line in enumerate(lines):
-        match = (
-            EXAM_LINE_RE.fullmatch(line)
-            or EXAM_COLON_RE.fullmatch(line)
-        )
-
-        if match:
-            module = match["module"].strip()
-            kind = match["kind"].strip()
-            break
-
-        # Exam type on its own line, module on the preceding line.
-        match = EXAM_KIND_RE.fullmatch(line)
-
-        if match and i > 0:
-            module = lines[i - 1]
-            kind = match["kind"].strip()
-            break
-
-    has_explicit_exam_details = bool(module and kind)
-
-    # Identify whether this is an exam-hall event.
-    is_exam_hall_event = bool(EXAM_LOCATION_RE.search(location))
-
-    # Re-examinations can have no location, so check the summary too.
-    is_reexam = bool(REEXAM_RE.search(summary))
-
     # Do not mistake administrative bookings for actual exams.
     if "Skrivsalsplatser digitala Beställ" in location:
         return None
 
-    # No explicit exam type? Infer it only for exam-hall events
-    # or explicitly named re-examinations.
-    if not module and (is_exam_hall_event or is_reexam):
-        module_lines = [
-            line for line in lines
-            if not CODE_RE.fullmatch(line)
-            and not re.fullmatch(r"ID\s*\d+", line, re.IGNORECASE)
-            and not re.match(
-                r"^(?:BScSem\d+|SASE)$",
-                line,
-                re.IGNORECASE,
-            )
-            and not re.search(
-                r"\b(?:Lund|Sölvegatan|Lovisastigen|Tunavägen)\b",
-                line,
-                re.IGNORECASE,
-            )
-        ]
+    lines = [line.strip() for line in desc.splitlines() if line.strip()]
 
-        if module_lines:
-            # The module is generally the last meaningful line
-            # before the TimeEdit event ID.
-            candidate = module_lines[-1]
-
-            # Avoid using generic instructions as a module name.
-            if not re.search(
-                r"\b(?:anmälan|digital tenta|digital re-exam)\b",
-                candidate,
-                re.IGNORECASE,
-            ):
-                module = candidate
-
-        if is_reexam:
-            kind = "omtentamen"
-        else:
-            kind = "tentamen"
-
-    # Explicit exam details are enough to identify an exam without a hall location.
-    if not (has_explicit_exam_details or is_exam_hall_event or is_reexam):
-        return None
-
-    if not module:
-        module = "Okänd modul"
-
-    if not kind:
-        kind = "tentamen"
-
-    course_match = CODE_RE.search(desc)
-
-    course = (
-        course_match["code"]
-        if course_match
-        else CODE_RE.search(summary).group()
-        if CODE_RE.search(summary)
-        else summary
-    )
+    # First, look for explicit module + exam type formats.
+    details = find_explicit_exam_details(lines)
+    if details:
+        module, kind = details
+    else:
+        # No explicit exam type? Infer it only for exam-hall events
+        # or explicitly named re-examinations.
+        is_exam_hall_event = bool(EXAM_LOCATION_RE.search(location))
+        # Re-examinations can have no location, so check the summary too.
+        is_reexam = bool(REEXAM_RE.search(summary))
+        if not (is_exam_hall_event or is_reexam):
+            return None
+        module = guess_module(lines)
+        kind = "omtentamen" if is_reexam else "tentamen"
 
     return Exam(
-        course=course,
-        module=module,
+        course=find_course(desc, summary),
+        module=module or "Okänd modul",
         kind=kind,
         start=start.astimezone(TZ),
     )
